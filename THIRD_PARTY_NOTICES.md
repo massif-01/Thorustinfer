@@ -28,6 +28,10 @@ retain their own copyright notices and licenses.
 
 - **2026-11-21:** Added runtime context and KV memory planning, W4A4 verification and MTP, and support for independent and block draft models in the 0.2.2 source.
 
+- **2026-12-03:** Adapted the Flash Next Q4 output-projection policy from
+  [orinfer v0.4.1](https://github.com/iMMIQ/orinfer/tree/c415d2b11336d95b6ed8159150ad9fd2052d3c1e).
+  The Thor offline builder recompiles the CUDA sources in the upstream execution package.
+
 ## Corresponding source for the distributed runtime
 
 Distribute `thorustinfer-0.2.2-source.tar.xz` together with
