@@ -10,27 +10,48 @@ use std::collections::{BTreeMap, BTreeSet};
 /// precision variants from roles, never from package kernel enumeration.
 pub(super) fn validate(manifest: &Manifest) -> Result<()> {
     let storage = Storage::new(&manifest.buffers);
-    let mut matrices = vec![("Q4_output".to_owned(), 248320, true)];
+    let mut matrices: Vec<(String, usize, usize, bool)> =
+        vec![("Q4_output".to_owned(), 248320, 2560, true)];
     for layer in 0..48 {
         if layer % 4 == 3 {
-            matrices.push((format!("Q4_blk.{layer}.attn_q"), 12288, true));
+            matrices.push((format!("Q4_blk.{layer}.attn_q"), 12288, 2560, true));
         } else {
-            matrices.push((format!("Q4_blk.{layer}.attn_gate"), 6144, true));
+            matrices.push((format!("Q4_blk.{layer}.attn_gate"), 6144, 2560, true));
             // QKV and Z deliberately share the Z sign vector.
-            matrices.push((format!("Q4_blk.{layer}.attn_qkv"), 10240, false));
+            matrices.push((format!("Q4_blk.{layer}.attn_qkv"), 10240, 2560, false));
+        }
+    }
+    let has_q4_out_proj = storage.names().any(|n| {
+        n.starts_with("Q4_blk.") && (n.contains(".ssm_out_") || n.contains(".attn_output_"))
+    });
+    if has_q4_out_proj {
+        for layer in 0..48 {
+            let role = if layer % 4 == 3 {
+                "attn_output"
+            } else {
+                "ssm_out"
+            };
+            let w8_weight = format!("W_blk.{layer}.{role}.weight_weight");
+            let w8_scale = format!("W_blk.{layer}.{role}.weight_scale");
+            if storage.names().any(|n| n == w8_weight || n == w8_scale) {
+                return Err(format!(
+                    "Duplicate resident W8 and Q4 banks for blk.{layer}.{role}"
+                ));
+            }
+            matrices.push((format!("Q4_blk.{layer}.{role}"), 2560, 6144, true));
         }
     }
     let selected: BTreeSet<_> = matrices
         .iter()
-        .map(|(prefix, _, _)| format!("{prefix}_packed"))
+        .map(|(prefix, _, _, _)| format!("{prefix}_packed"))
         .collect();
-    for (prefix, outputs, signs) in matrices {
+    for (prefix, outputs, inputs, signs) in matrices {
         for (suffix, dtype, shape) in [
-            ("packed", Dtype::U16, vec![outputs, 640]),
+            ("packed", Dtype::U16, vec![outputs, inputs / 4]),
             ("scale", Dtype::F16, vec![outputs]),
         ]
         .into_iter()
-        .chain(signs.then_some(("signs", Dtype::I8, vec![2560])))
+        .chain(signs.then_some(("signs", Dtype::I8, vec![inputs])))
         {
             storage.check(&format!("{prefix}_{suffix}"), dtype, true, |b| {
                 Ok(b.shape == shape)
@@ -328,5 +349,77 @@ mod tests {
             "weight_parameters":0,"weight_scope":"test"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn optional_q4_out_proj_enforces_single_resident_bank() {
+        use crate::artifact::{Access, Buffer};
+        use crate::model::TensorIdentity;
+        let weight_buf = |name: String, dtype: Dtype, shape: Vec<usize>| Buffer {
+            name: name.clone(),
+            dtype,
+            shape,
+            layout: "native_contiguous".into(),
+            alignment: 256,
+            access: Access::Read,
+            data: Some(TensorIdentity {
+                tensor: name,
+                sha256: "0".repeat(64),
+            }),
+        };
+        let mut m = manifest(0);
+        fn bank(name: &str, n: usize, k: usize, signs: bool) -> Vec<(String, Dtype, Vec<usize>)> {
+            let mut parts = vec![
+                (format!("{name}_packed"), Dtype::U16, vec![n, k / 4]),
+                (format!("{name}_scale"), Dtype::F16, vec![n]),
+            ];
+            if signs {
+                parts.push((format!("{name}_signs"), Dtype::I8, vec![k]));
+            }
+            parts
+        }
+        let mut common = bank("Q4_output", 248320, 2560, true);
+        let mut outputs = Vec::new();
+        let mut legacy = Vec::new();
+        for layer in 0..48 {
+            let prefix = format!("Q4_blk.{layer}");
+            let role = if layer % 4 == 3 {
+                common.extend(bank(&format!("{prefix}.attn_q"), 12288, 2560, true));
+                "attn_output"
+            } else {
+                common.extend(bank(&format!("{prefix}.attn_gate"), 6144, 2560, true));
+                common.extend(bank(&format!("{prefix}.attn_qkv"), 10240, 2560, false));
+                "ssm_out"
+            };
+            outputs.extend(bank(&format!("{prefix}.{role}"), 2560, 6144, true));
+            legacy.push(weight_buf(
+                format!("W_blk.{layer}.{role}.weight_weight"),
+                Dtype::I8,
+                vec![2560, 6144],
+            ));
+            legacy.push(weight_buf(
+                format!("W_blk.{layer}.{role}.weight_scale"),
+                Dtype::F16,
+                vec![2560],
+            ));
+        }
+        m.buffers
+            .extend(common.into_iter().map(|(n, d, s)| weight_buf(n, d, s)));
+        let common_len = m.buffers.len();
+        m.buffers.extend(legacy);
+        validate(&m).unwrap();
+        let duplicate = m.buffers.pop().unwrap();
+        m.buffers.truncate(common_len);
+        m.buffers
+            .extend(outputs.into_iter().map(|(n, d, s)| weight_buf(n, d, s)));
+        validate(&m).unwrap();
+        m.buffers.push(duplicate);
+        assert!(validate(&m).unwrap_err().contains("Duplicate resident"));
+        m.buffers.pop();
+        let mut signs = m.buffers.pop().unwrap();
+        assert!(validate(&m).is_err());
+        signs.shape = vec![2560];
+        m.buffers.push(signs);
+        assert!(validate(&m).is_err());
     }
 }

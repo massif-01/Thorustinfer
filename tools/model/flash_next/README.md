@@ -1,5 +1,45 @@
 # Flash Next 离线构建
 
+## 为 Thor 构建上游 Flash Next 执行包
+
+上游 `immiq/Qwen3.8-Flash-Next-Orinfer-E8P-Q2A8` 的量化权重可以直接保留。
+Flash Next 适配器依据权重角色识别主干输出投影布局。旧布局使用 W8；上游
+v0.4.1 对 36 个 GDN 和 12 个注意力输出投影使用带符号旋转的 Q4，每个输出行
+有独立的 scale。两种布局都沿用模型自己的专家、预填充、解码和 MTP 执行绑定。
+
+在 Linux 构建机上准备支持 `sm_110a` 的 CUDA 13 编译器、与原包匹配的
+TileLang 0.1.15 头文件以及项目的离线 Python 环境。构建只读取模型描述和
+Orin 执行包，不需要 GPU 或权重分片。以下命令从仓库根目录执行。
+
+```bash
+base=https://huggingface.co/immiq/Qwen3.8-Flash-Next-Orinfer-E8P-Q2A8/resolve
+revision=286b9e15fff65b224e211e9054ee6d633738206f
+pkg=28040d50317572c45552b2da77517fbffb49da0547ca3ea8882c1cff2db9664a
+mkdir -p artifacts/flash-next-import
+cd artifacts/flash-next-import
+curl -fL "$base/$revision/cache/model.json" -o model.json
+curl -fLO https://github.com/iMMIQ/orinfer/releases/download/v0.4.1/orinfer-exec-flash-next-a8-sm87-v0.4.1.tar.xz
+tar xf orinfer-exec-flash-next-a8-sm87-v0.4.1.tar.xz
+cd ../..
+work=artifacts/flash-next-import
+uv run --locked python -m thorustinfer_build.models.flash_next.thor_package \
+  "$work/model.json" "$work/$pkg" "$work/thor" --jobs 4 \
+  --tilelang /path/to/site-packages/tilelang
+```
+
+将 `thor/cache/` 中的执行包与模型描述覆盖到该版本模型的本地工作副本，
+保留原来的 `cache/weights`、`cache/cpu` 和 tokenizer。使用包含本次适配器
+修改的引擎。
+
+```bash
+model=/path/to/local/flash-next-model
+cp -R --remove-destination "$work/thor/cache/." "$model/cache/"
+thorustinfer plan-model "$model" > flash-next-plan.json
+```
+
+`plan-model` 检查模型执行计划。设备上的实际生成、输出质量、内存和速度需用完整权重实测。
+
+
 在线推理由 Rust 执行，TileLang 只参与离线编译。部署目录使用 HF 配置与 tokenizer、`cache/model.json`、标准 safetensors 权重，以及由 digest 固定的执行包。数据格式与 C ABI 均为版本 1。
 
 ## 重建当前原生模型
@@ -51,7 +91,7 @@ uv run --locked --project tools/environments/cuda python -m thorustinfer_build.m
 
 ## 计算与状态契约
 
-专家使用自有整数 E8P Q2A8；GDN QKV/Z、QSA Q/gate 和 target/MTP 共享输出头采用 signed-block128 旋转、输出行 scale 的码表 Q4A8。GDN/QSA 输出投影、共享 FFN 与草稿 Q/O 保留 W8，其余敏感部分维持混合精度。E8P 的完整 A8 位平面分解用两个 INT4 Tensor Core 点积恢复完整 A8 的 INT32 点积。权重只保留一份压缩 bank。
+专家使用自有整数 E8P Q2A8；GDN QKV/Z、QSA Q/gate 和 target/MTP 共享输出头采用 signed-block128 旋转、输出行 scale 的码表 Q4A8。GDN/QSA 输出投影按模型包选择 W8 或旋转 Q4，共享 FFN 与草稿 Q/O 保留 W8，其余敏感部分维持混合精度。E8P 的完整 A8 位平面分解用两个 INT4 Tensor Core 点积恢复完整 A8 的 INT32 点积。权重只保留一份压缩 bank。
 
 prefill 模板接受 1–4096 行，更长输入分块。普通 decode、混合 batch 与 MTP 验证共享最大 1024 行的 target 计算；draft/warm 共享最大 512 行。完整模型共用执行流程，局部 launch 按真实行数执行。局部实现由离线测量选择。辅助算子统一动态模板，HC 无损指数、QSA radix shift 等标量参数在运行时传入，保持同一计算几何。
 
